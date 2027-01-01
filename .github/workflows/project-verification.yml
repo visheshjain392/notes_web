@@ -1,0 +1,135 @@
+# Independent GitHub project automation. No ChatGPT Tasks, AI scheduler, paid service or production secrets.
+# Account-wide Actions budget verified $0; paid overage blocked. Use standard runners. No release files are uploaded.
+name: Project build and verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: project-verification-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Read-only tracked source and release integrity checks
+        env:
+          CHECK_MODE: source
+        run: |
+          python3 - <<'PY'
+          import ast,csv,json,subprocess,zipfile
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit,unquote
+          from collections import Counter
+          import os
+          mode=os.environ.get('CHECK_MODE','source')
+          files=[Path(os.fsdecode(p)) for p in subprocess.check_output(['git','ls-files','-z']).split(b'\0') if p]
+          counts=Counter(); errors=[]
+          class Page(HTMLParser):
+              def __init__(self,p):
+                  super().__init__(convert_charrefs=False); self.p=p; self.script=None; self.parts=[]
+              def handle_starttag(self,tag,attrs):
+                  attrs=dict(attrs)
+                  if mode!='static': return
+                  if tag=='script':
+                      self.script=attrs.get('type','').lower()
+                      self.parts=[]
+                      if attrs.get('src'): self.local(attrs['src'])
+                  if tag=='link' and 'stylesheet' in attrs.get('rel','').lower():
+                      self.local(attrs.get('href',''))
+              def local(self,value):
+                  if not value: return
+                  u=urlsplit(value)
+                  if not u.scheme and not u.netloc and u.path and not u.path.startswith('/'):
+                      if not (self.p.parent/unquote(u.path)).is_file(): raise ValueError('missing local script or stylesheet')
+              def handle_data(self,data):
+                  if self.script is not None: self.parts.append(data)
+              def handle_endtag(self,tag):
+                  if tag=='script' and self.script is not None:
+                      if self.script in ('','module','text/javascript','application/javascript','text/ecmascript'):
+                          src=''.join(self.parts)
+                          if src.strip():
+                              lang='module' if self.script=='module' else 'commonjs'
+                              r=subprocess.run(['node','--input-type='+lang,'--check'],input=src,text=True,capture_output=True)
+                              if r.returncode: raise ValueError('inline JavaScript syntax')
+                      self.script=None; self.parts=[]
+          for p in files:
+              if not p.is_file() or p.is_symlink() or any(x in ('node_modules','.venv','__pycache__','.git','vendor') for x in p.parts): continue
+              if p.name.startswith('.env') or any(x in ('credentials.json','token.json') for x in p.parts): continue
+              suffix=p.suffix.lower()
+              try:
+                  if suffix in ('.zip','.xlsx','.docx','.pptx','.pbix'):
+                      with p.open('rb') as f: header=f.read(150)
+                      if header.startswith(b'version https://git-lfs.github.com/spec/v1'):
+                          counts['LFS pointer (not downloaded)']+=1; continue
+                      if zipfile.is_zipfile(p):
+                          with zipfile.ZipFile(p) as z:
+                              if sum(x.file_size for x in z.infolist())>250_000_000:
+                                  counts['large archive index only']+=1; continue
+                              if z.testzip(): raise ValueError('archive CRC')
+                          counts['archive CRC']+=1
+                      elif suffix=='.pbix':
+                          if not p.stat().st_size: raise ValueError('empty dashboard')
+                          counts['dashboard file']+=1
+                      else: raise ValueError('invalid archive')
+                  elif suffix=='.pdf':
+                      with p.open('rb') as f: assert b'%PDF-' in f.read(1024)
+                      counts['PDF header']+=1
+                  elif suffix=='.ipynb':
+                      n=json.loads(p.read_text(encoding='utf-8-sig'))
+                      assert isinstance(n.get('cells'),list) and isinstance(n.get('nbformat'),int)
+                      assert all(isinstance(c,dict) and 'cell_type' in c and isinstance(c.get('source'),(str,list)) for c in n['cells'])
+                      counts['notebook schema']+=1
+                  elif suffix=='.py':
+                      import tokenize
+                      with tokenize.open(p) as f: ast.parse(f.read(),filename=str(p))
+                      counts['Python syntax']+=1
+                  elif suffix=='.html':
+                      raw=p.read_text(encoding='utf-8-sig')
+                      if not raw.strip(): raise ValueError('empty markup')
+                      parser=Page(p); parser.feed(raw); parser.close()
+                      counts['HTML parse']+=1
+                  elif p.name in ('package.json','package-lock.json','manifest.json') or suffix=='.json' and 'data' in p.parts:
+                      json.loads(p.read_text(encoding='utf-8-sig')); counts['JSON']+=1
+                  elif suffix=='.csv':
+                      enc='utf-8-sig'
+                      try:
+                          with p.open(encoding=enc,newline='') as f:
+                              for _ in csv.reader(f): pass
+                      except UnicodeDecodeError:
+                          with p.open(encoding='latin-1',newline='') as f:
+                              for _ in csv.reader(f): pass
+                      counts['CSV read']+=1
+                  elif mode=='static' and suffix in ('.js','.mjs','.cjs') and not p.name.endswith('.min.js'):
+                      run=subprocess.run(['node','--check',str(p)],capture_output=True)
+                      if run.returncode: raise ValueError('JavaScript syntax')
+                      counts['JavaScript syntax']+=1
+                  elif suffix in ('.ts','.tsx','.jsx','.dart','.css','.sql','.md','.txt','.yaml','.yml','.js','.mjs','.cjs') and '.github' not in p.parts:
+                      if p.stat().st_size: counts['nonempty source or docs']+=1
+                      else: counts['empty placeholder source']+=1
+              except Exception as e:
+                  errors.append(f'{p}: {type(e).__name__} ({str(e) if isinstance(e,ValueError) and type(e)==ValueError and str(e) in ("archive CRC","empty markup","invalid archive","empty dashboard","missing local script or stylesheet","inline JavaScript syntax","JavaScript syntax") else "validation failure"})')
+          print('Read-only checks:',dict(counts))
+          for error in errors[:40]: print(error)
+          if errors: raise SystemExit(f'{len(errors)} validation failure(s)')
+          if not counts: raise SystemExit('No checkable project files found')
+          PY
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: "Note-app/frontend"
+      - run: npm run build
+        working-directory: "Note-app/frontend"
